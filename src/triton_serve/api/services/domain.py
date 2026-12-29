@@ -129,6 +129,7 @@ def reset_and_wake(db: Session, service_id: int) -> None:
     service = get_service_or_not_found(db, service_id)
     service.restart_attempts = 0
     service.last_attempt_at = None
+    service.recovered_at = None
     service.last_active_time = timezone_aware_now()
     service.runtime_status = RuntimeStatus.RECOVERING
     # any managed image that is not ready is re-queued, not just a failed one: a build whose worker

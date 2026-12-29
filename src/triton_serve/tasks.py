@@ -6,7 +6,7 @@ from sqlalchemy.orm import joinedload, selectinload
 
 from triton_serve.api.services.execute import execute
 from triton_serve.api.services.observe import observe
-from triton_serve.api.services.reconcile import decide
+from triton_serve.api.services.reconcile import ObservedState, decide
 from triton_serve.builder.execute import (  # noqa: F401  (registers the tasks on the app)
     build_image,
     reap_stale_builds,
@@ -76,6 +76,29 @@ def _backoff_seconds(attempts: int, base: int, cap: int) -> int:
     return min(base * (2 ** max(attempts - 1, 0)), cap)
 
 
+def _attempts_for_decision(service: Service, observed: ObservedState, now: datetime) -> int:
+    """Keep the recovery clock running across a healthy scale-to-zero."""
+    if not service.restart_attempts or service.desired_state != DesiredState.AVAILABLE:
+        service.recovered_at = None
+        return service.restart_attempts
+
+    sleeping = service.runtime_status == RuntimeStatus.IDLE and observed == ObservedState.EXITED_OK
+    if observed == ObservedState.RUNNING:
+        service.recovered_at = service.recovered_at or now
+    elif not sleeping or service.recovered_at is None:
+        service.recovered_at = None
+        return service.restart_attempts
+
+    if (now - service.recovered_at).total_seconds() > settings.service_restart_cooldown:
+        service.restart_attempts = 0
+        service.last_attempt_at = None
+        service.recovered_at = None
+
+    # A normal wake can start a cleanly stopped service during the cooldown. Keep the
+    # actual count on the row so a failed start or another crash still exhausts it.
+    return 0 if sleeping else service.restart_attempts
+
+
 def _orphans(stored: list[StoredVersion], known: set[tuple[str, int]], cutoff: datetime) -> list[StoredVersion]:
     """Picks the stored versions no database row accounts for and that are older than the cutoff.
 
@@ -141,7 +164,7 @@ def update_service_status() -> None:
                         observed=observation.state,
                         drifted=observation.drifted,
                         replica_target=target,
-                        attempts=service.restart_attempts,
+                        attempts=_attempts_for_decision(service, observation.state, now),
                         max_attempts=settings.service_max_restart_attempts,
                     )
                     LOG.debug(

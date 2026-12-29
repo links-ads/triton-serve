@@ -24,20 +24,7 @@ def _recreate(db: Session, client: DockerClient, service: Service, settings: App
 def _spend_attempt(service: Service) -> None:
     service.restart_attempts += 1
     service.last_attempt_at = timezone_aware_now()
-
-
-def _maybe_reset_budget(service: Service, cooldown: int) -> None:
-    """Return the crash budget once a recovered service has stayed READY past the cooldown.
-
-    last_attempt_at marks the last recovery attempt; a READY observation never stamps it, so a
-    READY service whose last attempt is older than the cooldown has been stably up and earns its
-    budget back. FAILED never reaches READY, so this can never revive a terminally failed service.
-    """
-    if service.restart_attempts and service.last_attempt_at is not None:
-        elapsed = (timezone_aware_now() - service.last_attempt_at).total_seconds()
-        if elapsed > cooldown:
-            service.restart_attempts = 0
-            service.last_attempt_at = None
+    service.recovered_at = None
 
 
 def execute(
@@ -76,6 +63,8 @@ def execute(
             case Action.STOP:
                 if (c := get_container_by_name(client, service.service_name)) is not None:
                     c.stop()
+                else:
+                    service.recovered_at = None
             case Action.REMOVE:
                 if (c := get_container_by_name(client, service.service_name)) is not None:
                     c.remove(force=True)
@@ -107,8 +96,9 @@ def execute(
         # reset when a failing service has been edited in order to retry
         service.restart_attempts = 0
         service.last_attempt_at = None
-    elif decision.status == RuntimeStatus.READY:
-        _maybe_reset_budget(service, settings.service_restart_cooldown)
+        service.recovered_at = None
+    elif action == Action.START:
+        service.recovered_at = None
     service.runtime_status = decision.status
     db.commit()
     db.refresh(service)

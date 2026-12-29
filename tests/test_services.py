@@ -41,7 +41,7 @@ def test_retry_columns_exist(test_db):
     from sqlalchemy import inspect
 
     cols = {c["name"] for c in inspect(test_db.connection()).get_columns("services")}
-    assert {"restart_attempts", "last_attempt_at"} <= cols
+    assert {"restart_attempts", "last_attempt_at", "recovered_at"} <= cols
 
 
 def test_lifecycle_enums_and_columns(test_db):
@@ -461,33 +461,36 @@ def test_failed_stays_terminal_after_cooldown(test_db, test_settings):
 
 
 @pytest.mark.order(after="test_failed_stays_terminal_after_cooldown")
-def test_budget_returns_after_sustained_ready(test_db, test_docker, test_settings):
+def test_budget_returns_after_sustained_ready(test_db, test_settings, monkeypatch):
     """A recovered service that stays READY past the cooldown earns its crash budget back, but a
     brief READY within the cooldown does not (so a fast crash-recover-crash flap cannot loop)."""
     from datetime import datetime, timedelta
 
-    from triton_serve.api.services.execute import execute
-    from triton_serve.api.services.reconcile import Action, Decision
+    from triton_serve import tasks
+    from triton_serve.api.services.observe import Observation
+    from triton_serve.api.services.reconcile import ObservedState
 
     svc = test_db.query(Service).filter(Service.service_name == "trt-srv_test_badimg").one()
-    ready = Decision(Action.NONE, RuntimeStatus.READY)
+    monkeypatch.setattr(tasks, "observe", lambda *args: Observation(ObservedState.RUNNING))
 
-    # within the cooldown: a fresh recovery attempt has not yet proven stable -> keep the budget spent
+    # A slow start can outlast the cooldown before the first healthy observation.
     svc.restart_attempts = 2
-    svc.last_attempt_at = datetime.now(UTC) - timedelta(seconds=5)
+    svc.last_attempt_at = datetime.now(UTC) - timedelta(seconds=test_settings.service_restart_cooldown + 60)
     svc.runtime_status = RuntimeStatus.RECOVERING
     test_db.commit()
-    execute(db=test_db, client=test_docker, service=svc, decision=ready, settings=test_settings)
+    update_service_status.apply()
     test_db.refresh(svc)
     assert svc.restart_attempts == 2
+    assert svc.recovered_at is not None
 
     # past the cooldown: sustained health returns the budget
-    svc.last_attempt_at = datetime.now(UTC) - timedelta(seconds=test_settings.service_restart_cooldown + 60)
+    svc.recovered_at -= timedelta(seconds=test_settings.service_restart_cooldown + 1)
     test_db.commit()
-    execute(db=test_db, client=test_docker, service=svc, decision=ready, settings=test_settings)
+    update_service_status.apply()
     test_db.refresh(svc)
     assert svc.restart_attempts == 0
     assert svc.last_attempt_at is None
+    assert svc.recovered_at is None
     assert svc.runtime_status == RuntimeStatus.READY
 
 
