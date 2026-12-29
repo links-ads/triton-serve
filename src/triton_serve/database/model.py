@@ -230,6 +230,7 @@ class Service(Base):
     priority: Mapped[int] = mapped_column(nullable=False)  # 0 is the lowest priority
     restart_attempts: Mapped[int] = mapped_column(nullable=False, default=0, server_default="0")
     last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
+    recovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
 
     models: Mapped[list[Model]] = relationship(secondary=model_service_association, backref="services")
     device_allocations: Mapped[list[DeviceAllocation]] = relationship(back_populates="service")
